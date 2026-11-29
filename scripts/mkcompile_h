@@ -64,6 +64,10 @@ UTS_VERSION="$(echo $UTS_VERSION $CONFIG_FLAGS $TIMESTAMP | cut -b -$UTS_LEN)"
 
   LD_VERSION=$($LD -v | head -n1 | sed 's/(compatible with [^)]*)//' \
 		      | sed 's/[[:space:]]*$//')
+  # ringkas: tanpa alamat repo toolchain di /proc/version, misalnya
+  # "clang version 22.0.2, LLD 22.0.2" tanpa "Android (...)", alamat web dan path build.
+  CC_VERSION=$(echo "$CC_VERSION" | sed -e 's/^Android ([^()]*) //' -e 's/ *([^()]*:\/\/[^()]*)//g' -e 's/ *(\/[^()]*)//g')
+  LD_VERSION=$(echo "$LD_VERSION" | sed -e 's/^Android ([^()]*) //' -e 's/ *([^()]*:\/\/[^()]*)//g' -e 's/ *(\/[^()]*)//g')
   printf '#define LINUX_COMPILER "%s"\n' "$CC_VERSION, $LD_VERSION"
 } > .tmpcompile
 
