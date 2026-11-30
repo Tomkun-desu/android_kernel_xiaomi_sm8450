@@ -41,8 +41,8 @@ jobs:
       KSU_BRANCH: dev-susfs
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu
       SUSFS_BRANCH: gki-android12-5.10
-      AK3_REPO: https://github.com/WildKernels/AnyKernel3
-      AK3_BRANCH: gki-2.0
+      AK3_REPO: https://github.com/osm0sis/AnyKernel3
+      AK3_BRANCH: master
       BUILD_TAG: ${{ inputs.tag }}
       SUSFS_COMMIT: ${{ inputs.susfs_commit }}
       KSU_COMMIT: ${{ inputs.ksu_commit }}
@@ -213,27 +213,34 @@ jobs:
       - name: Package flashable zip
         env:
           TAG_SUFFIX: ${{ steps.tag.outputs.suffix }}
+          SUSFS_SHA: ${{ steps.pins.outputs.susfs_sha }}
         run: |
           set -euo pipefail
           mkdir -p dist
           ZIP="SM8450-${DEVICE}-KSU-SUSFS${TAG_SUFFIX}.zip"
           AK3_SHA="$(git ls-remote "$AK3_REPO" "refs/heads/$AK3_BRANCH" | awk '{print $1; exit}')"
           [[ "$AK3_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot resolve AnyKernel3 tip" >&2; exit 1; }
-          git clone -q -b "$AK3_BRANCH" "$AK3_REPO" /tmp/ak3
-          if [ "$(git -C /tmp/ak3 rev-parse HEAD)" != "$AK3_SHA" ]; then
+          git clone -q --depth 1 -b "$AK3_BRANCH" "$AK3_REPO" /tmp/ak3
+          [ "$(git -C /tmp/ak3 rev-parse HEAD)" = "$AK3_SHA" ] || {
             git -C /tmp/ak3 fetch -q --depth=1 origin "$AK3_SHA"
-            git -C /tmp/ak3 checkout -q "$AK3_SHA"
-          fi
+            git -C /tmp/ak3 checkout -q "$AK3_SHA"; }
           [ "$(git -C /tmp/ak3 rev-parse HEAD)" = "$AK3_SHA" ] || { echo "ERROR: AK3 pin mismatch" >&2; exit 1; }
           rm -rf /tmp/ak3/.git
           cp out/arch/arm64/boot/Image /tmp/ak3/Image
           test -s /tmp/ak3/Image
-          sed -i -e 's/^kernel.string=.*/kernel.string=SM8450 (ingres) KernelSU-Next + SUSFS/' /tmp/ak3/anykernel.sh
-          grep -qx 'do.devicecheck=0' /tmp/ak3/anykernel.sh || { echo "ERROR: AK3 devicecheck drift" >&2; exit 1; }
+          sed -i \
+            -e 's/^kernel.string=.*/kernel.string=SM8450 (ingres) KernelSU-Next + SUSFS/' \
+            -e 's/^do.devicecheck=.*/do.devicecheck=0/' \
+            -e 's/^do.modules=.*/do.modules=0/' \
+            -e 's/^BLOCK=.*/BLOCK=boot;/' \
+            -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' \
+            -e 's/^RAMDISK_COMPRESSION=.*/RAMDISK_COMPRESSION=auto;/' \
+            -e 's/^PATCH_VBMETA_FLAG=.*/PATCH_VBMETA_FLAG=auto;/' \
+            /tmp/ak3/anykernel.sh
           printf '%s\n' \
             "  +--------------------------------------+" \
             "  |  SM8450 - KernelSU-Next + SUSFS      |" \
-            "  |  floating build, ingers kernel       |" \
+            "  |  floating build, ingres kernel       |" \
             "  +--------------------------------------+" > /tmp/ak3/banner
           {
             echo "device=$DEVICE"
