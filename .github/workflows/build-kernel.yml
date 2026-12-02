@@ -1,0 +1,337 @@
+name: Build Kernel (KSU-Next + SUSFS + NoMount, floating)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Custom build tag (optional) - added to the zip and artifact name"
+        required: false
+        default: ""
+        type: string
+      susfs_commit:
+        description: "SUSFS commit (empty = latest of simonpunk/susfs4ksu gki-android12-5.10)"
+        required: false
+        default: ""
+        type: string
+      ksu_commit:
+        description: "KernelSU-Next commit (empty = latest of pershoot/KernelSU-Next dev-susfs)"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches: [d2n-5.10.275]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    env:
+      DEVICE: ingres
+      CLANG_TAG: android-12.0.0_r0.16
+      CLANG_VER: clang-r416183b
+      KSU_REPO: https://github.com/pershoot/KernelSU-Next
+      KSU_BRANCH: dev-susfs
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu
+      SUSFS_BRANCH: gki-android12-5.10
+      NOMOUNT_REPO: https://github.com/kingD2N/nomount
+      NOMOUNT_REF: master
+      AK3_REPO: https://github.com/osm0sis/AnyKernel3
+      AK3_BRANCH: master
+      BUILD_TAG: ${{ inputs.tag }}
+      SUSFS_COMMIT: ${{ inputs.susfs_commit }}
+      KSU_COMMIT: ${{ inputs.ksu_commit }}
+
+    steps:
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Resolve build tag
+        id: tag
+        run: |
+          TAG="${BUILD_TAG//[^A-Za-z0-9._-]/-}"
+          echo "suffix=${TAG:+-$TAG}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve floating pins
+        id: pins
+        run: |
+          set -euo pipefail
+          resolve() { # $1=repo $2=ref $3=override
+            local sha="${3:-}"
+            if [ -z "$sha" ]; then
+              sha="$(git ls-remote "$1" "$2" | awk '{print $1; exit}')"
+            fi
+            [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot resolve $1 $2 (got '$sha')" >&2; exit 1; }
+            printf '%s' "$sha"
+          }
+          SUSFS="$(resolve "$SUSFS_REPO" "refs/heads/$SUSFS_BRANCH" "$SUSFS_COMMIT")"
+          KSU="$(resolve "$KSU_REPO" "refs/heads/$KSU_BRANCH" "$KSU_COMMIT")"
+          NOMOUNT="$(resolve "$NOMOUNT_REPO" "refs/heads/$NOMOUNT_REF" "")"
+          echo "susfs_sha=$SUSFS" >> "$GITHUB_OUTPUT"
+          echo "ksu_sha=$KSU" >> "$GITHUB_OUTPUT"
+          echo "nomount_sha=$NOMOUNT" >> "$GITHUB_OUTPUT"
+          echo "SUSFS   $SUSFS ($SUSFS_BRANCH)"
+          echo "KSU     $KSU ($KSU_BRANCH)"
+          echo "NOMOUNT $NOMOUNT ($NOMOUNT_REF)"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost "$AGENT_TOOLSDIRECTORY/CodeQL"
+          df -h /
+
+      - name: Add swap (ThinLTO link needs more than 16 GB)
+        run: |
+          swapon --show
+          sudo rm -f /swapfile-ci
+          sudo fallocate -l 16G /swapfile-ci || sudo dd if=/dev/zero of=/swapfile-ci bs=1M count=16384 status=none
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci
+          sudo swapon /swapfile-ci
+          swapon --show
+          free -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev dwarves zip unzip cpio rsync
+          sudo apt-get install -y --no-install-recommends libtinfo5 || true
+
+      - name: Install AOSP clang ${{ env.CLANG_VER }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/toolchain"
+          curl -fsSL --retry 3 -o /tmp/clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/${CLANG_TAG}/${CLANG_VER}.tar.gz"
+          tar -xzf /tmp/clang.tar.gz -C "$HOME/toolchain"
+          echo "$HOME/toolchain/bin" >> "$GITHUB_PATH"
+          "$HOME/toolchain/bin/clang" --version
+
+      - name: Add KernelSU-Next @ resolved tip
+        env:
+          KSU_SHA: ${{ steps.pins.outputs.ksu_sha }}
+        run: |
+          set -euo pipefail
+          git clone -q -b "$KSU_BRANCH" "$KSU_REPO" KernelSU-Next
+          if [ "$(git -C KernelSU-Next rev-parse HEAD)" != "$KSU_SHA" ]; then
+            for i in 1 2 3; do
+              git -C KernelSU-Next fetch -q origin "$KSU_SHA" && break || sleep 5
+            done
+            git -C KernelSU-Next checkout -q -B "$KSU_BRANCH" "$KSU_SHA"
+          fi
+          # Kbuild derives its version from history + tags, so refuse shallow trees
+          [ "$(git -C KernelSU-Next rev-parse --is-shallow-repository)" = "false" ] || {
+            echo "ERROR: KernelSU-Next checkout is shallow, version would be wrong" >&2; exit 1; }
+          [ "$(git -C KernelSU-Next rev-parse HEAD)" = "$KSU_SHA" ] || { echo "ERROR: KSU pin mismatch" >&2; exit 1; }
+          git -C KernelSU-Next log -1 --format='KernelSU-Next %H %ad %s' --date=short
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> drivers/Makefile
+          grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig ||
+            sed -i '/^endmenu/i source "drivers/kernelsu/Kconfig"' drivers/Kconfig
+
+      - name: Add SUSFS @ resolved tip
+        env:
+          SUSFS_SHA: ${{ steps.pins.outputs.susfs_sha }}
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5; do
+            git clone -q --filter=blob:none -b "$SUSFS_BRANCH" "$SUSFS_REPO" /tmp/susfs4ksu && break || sleep 5
+          done
+          if [ "$(git -C /tmp/susfs4ksu rev-parse HEAD)" != "$SUSFS_SHA" ]; then
+            for i in 1 2 3; do
+              git -C /tmp/susfs4ksu fetch -q origin "$SUSFS_SHA" && break || sleep 5
+            done
+            git -C /tmp/susfs4ksu checkout -q "$SUSFS_SHA"
+          fi
+          [ "$(git -C /tmp/susfs4ksu rev-parse HEAD)" = "$SUSFS_SHA" ] || { echo "ERROR: SUSFS pin mismatch" >&2; exit 1; }
+          SUSFS_VER=$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' /tmp/susfs4ksu/kernel_patches/include/linux/susfs.h)
+          echo "SUSFS $SUSFS_VER at $(git -C /tmp/susfs4ksu rev-parse --short HEAD) $(git -C /tmp/susfs4ksu log -1 --format='%ad %s' --date=short)"
+          cp /tmp/susfs4ksu/kernel_patches/fs/susfs.c fs/susfs.c
+          cp /tmp/susfs4ksu/kernel_patches/include/linux/susfs.h \
+             /tmp/susfs4ksu/kernel_patches/include/linux/susfs_def.h include/linux/
+          PATCH="/tmp/susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch"
+          test -s "$PATCH"
+          # context-only drift (LTS lines changing around a hook) is tolerated at -C1;
+          # anything that still fails is a real conflict and stops the build
+          APPLY_OPTS=""
+          if ! git apply --check "$PATCH"; then
+            echo "::warning::SUSFS patch context drifted, retrying with -C1 on $(git rev-parse --short HEAD)"
+            APPLY_OPTS="-C1"
+            git apply --check $APPLY_OPTS "$PATCH" || {
+              echo "ERROR: SUSFS hook patch no longer applies to $(git rev-parse --short HEAD)" >&2; exit 1; }
+          fi
+          git apply $APPLY_OPTS "$PATCH"
+          test -f fs/susfs.c && grep -q 'susfs.o' fs/Makefile
+          rm -rf .git/rebase-apply 2>/dev/null || true
+
+      - name: Add NoMount @ resolved tip
+        env:
+          NOMOUNT_SHA: ${{ steps.pins.outputs.nomount_sha }}
+        run: |
+          set -euo pipefail
+          git clone -q --depth 1 -b "$NOMOUNT_REF" "$NOMOUNT_REPO" /tmp/nomount
+          [ "$(git -C /tmp/nomount rev-parse HEAD)" = "$NOMOUNT_SHA" ] || {
+            git -C /tmp/nomount fetch -q --depth=1 origin "$NOMOUNT_SHA" &&
+            git -C /tmp/nomount checkout -q "$NOMOUNT_SHA"; }
+          [ "$(git -C /tmp/nomount rev-parse HEAD)" = "$NOMOUNT_SHA" ] || { echo "ERROR: NoMount pin mismatch" >&2; exit 1; }
+          echo "NoMount $(sed -n 's/^#define NOMOUNT_BASE_VERSION "\(.*\)"/\1/p' /tmp/nomount/kernel/src/nomount.h) at $(git -C /tmp/nomount rev-parse --short HEAD)"
+          mkdir -p fs/nomount
+          cp /tmp/nomount/kernel/src/* fs/nomount/
+          printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> fs/Makefile
+          awk '
+            /^endmenu/ { last = NR }
+            { lines[NR] = $0 }
+            END {
+              for (i = 1; i <= NR; i++) {
+                if (i == last) print "source \"fs/nomount/Kconfig\""
+                print lines[i]
+              }
+            }
+          ' fs/Kconfig > fs/Kconfig.tmp && mv fs/Kconfig.tmp fs/Kconfig
+          grep -q 'fs/nomount/Kconfig' fs/Kconfig
+          grep -q 'nomount/' fs/Makefile
+
+      - name: Verify source pairing
+        run: |
+          set -euo pipefail
+          SUSFS_VER=$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' include/linux/susfs.h)
+          KSU_ABI_VER=$(sed -n 's/.*SUSFS_VERSION_STR "\(.*\)".*/\1/p' KernelSU-Next/kernel/susfs/susfs_abi.h | head -1)
+          echo "kernel SUSFS: $SUSFS_VER / KSU ABI: $KSU_ABI_VER"
+          [ -n "$SUSFS_VER" ] && [ -n "$KSU_ABI_VER" ]
+          if [ "$SUSFS_VER" != "$KSU_ABI_VER" ]; then
+            newest=$(printf '%s\n%s\n' "${SUSFS_VER#v}" "${KSU_ABI_VER#v}" | sort -V | tail -1)
+            [ "$newest" = "${SUSFS_VER#v}" ] ||
+              { echo "kernel SUSFS $SUSFS_VER is older than KernelSU-Next ABI $KSU_ABI_VER"; exit 1; }
+            echo "::warning::kernel SUSFS $SUSFS_VER, KernelSU-Next ABI $KSU_ABI_VER"
+          fi
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_PRODUCT="$DEVICE" gki_defconfig
+          scripts/kconfig/merge_config.sh -m -O out out/.config \
+            arch/arm64/configs/vendor/waipio_GKI.config \
+            arch/arm64/configs/vendor/xiaomi_GKI.config \
+            "arch/arm64/configs/vendor/${DEVICE}_GKI.config" \
+            arch/arm64/configs/vendor/debugfs.config
+          scripts/config --file out/.config \
+            -e KSU -e KSU_SUSFS \
+            -e KSU_SUSFS_SUS_PATH -e KSU_SUSFS_SUS_MOUNT -e KSU_SUSFS_SUS_KSTAT \
+            -e KSU_SUSFS_SUS_MAP -e KSU_SUSFS_SPOOF_UNAME -e KSU_SUSFS_ENABLE_LOG \
+            -e KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -e KSU_SUSFS_OPEN_REDIRECT \
+            -e NOMOUNT
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_PRODUCT="$DEVICE" olddefconfig
+
+      - name: Build Image
+        run: |
+          ( while sleep 120; do echo "[build] still compiling $(date -u +%H:%M:%S)"; done ) &
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 TARGET_PRODUCT="$DEVICE" \
+            LD="ld.lld --thinlto-jobs=2" -j"$(nproc)" Image
+
+      - name: Verify image and config
+        run: |
+          set -euo pipefail
+          [ -s out/arch/arm64/boot/Image ] || { echo "MISSING: out/arch/arm64/boot/Image"; exit 1; }
+          [ -s out/fs/susfs.o ] || { echo "MISSING: out/fs/susfs.o"; exit 1; }
+          [ -s out/drivers/kernelsu/built-in.a ] || { echo "MISSING: out/drivers/kernelsu/built-in.a"; exit 1; }
+          [ -s out/fs/nomount/nomount.o ] || { echo "MISSING: out/fs/nomount/nomount.o"; exit 1; }
+          grep -qx 'CONFIG_KSU=y' out/.config || { echo "CONFIG_KSU is not y:"; grep KSU out/.config; exit 1; }
+          grep -qx 'CONFIG_KSU_SUSFS=y' out/.config || { echo "CONFIG_KSU_SUSFS is not y:"; grep SUSFS out/.config; exit 1; }
+          grep -qx 'CONFIG_NOMOUNT=y' out/.config || { echo "CONFIG_NOMOUNT is not y:"; grep NOMOUNT out/.config; exit 1; }
+          echo "kernelrelease: $(cat out/include/config/kernel.release)"
+
+      - name: Package flashable zip
+        env:
+          TAG_SUFFIX: ${{ steps.tag.outputs.suffix }}
+          SUSFS_SHA: ${{ steps.pins.outputs.susfs_sha }}
+          NOMOUNT_SHA: ${{ steps.pins.outputs.nomount_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ZIP="SM8450-${DEVICE}-KSU-SUSFS-NoMount${TAG_SUFFIX}.zip"
+          AK3_SHA="$(git ls-remote "$AK3_REPO" "refs/heads/$AK3_BRANCH" | awk '{print $1; exit}')"
+          [[ "$AK3_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot resolve AnyKernel3 tip" >&2; exit 1; }
+          git clone -q --depth 1 -b "$AK3_BRANCH" "$AK3_REPO" /tmp/ak3
+          [ "$(git -C /tmp/ak3 rev-parse HEAD)" = "$AK3_SHA" ] || {
+            git -C /tmp/ak3 fetch -q --depth=1 origin "$AK3_SHA"
+            git -C /tmp/ak3 checkout -q "$AK3_SHA"; }
+          [ "$(git -C /tmp/ak3 rev-parse HEAD)" = "$AK3_SHA" ] || { echo "ERROR: AK3 pin mismatch" >&2; exit 1; }
+          rm -rf /tmp/ak3/.git
+          cp out/arch/arm64/boot/Image /tmp/ak3/Image
+          test -s /tmp/ak3/Image
+          sed -i \
+            -e 's/^kernel.string=.*/kernel.string=SM8450 (ingres) KernelSU-Next + SUSFS + NoMount/' \
+            -e 's/^do.devicecheck=.*/do.devicecheck=0/' \
+            -e 's/^do.modules=.*/do.modules=0/' \
+            -e 's/^BLOCK=.*/BLOCK=boot;/' \
+            -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=auto;/' \
+            -e 's/^RAMDISK_COMPRESSION=.*/RAMDISK_COMPRESSION=auto;/' \
+            -e 's/^PATCH_VBMETA_FLAG=.*/PATCH_VBMETA_FLAG=auto;/' \
+            /tmp/ak3/anykernel.sh
+          printf '%s\n' \
+            "  +--------------------------------------+" \
+            "  |  SM8450 - KSU-Next+SUSFS+NoMount     |" \
+            "  |  floating build, ingres kernel       |" \
+            "  +--------------------------------------+" > /tmp/ak3/banner
+          {
+            echo "device=$DEVICE"
+            echo "kernel=$(cat out/include/config/kernel.release)"
+            echo "repo=${GITHUB_REPOSITORY}"
+            echo "branch=${GITHUB_REF_NAME}"
+            echo "commit=$(git rev-parse --short HEAD)"
+            echo "ksu=$(git -C KernelSU-Next rev-parse HEAD) ($KSU_BRANCH)"
+            echo "susfs=$SUSFS_SHA ($SUSFS_BRANCH)"
+            echo "nomount=$NOMOUNT_SHA ($NOMOUNT_REF)"
+            echo "ak3=$AK3_SHA ($AK3_BRANCH)"
+            echo "tag=${TAG_SUFFIX#-}"
+            echo "clang=$CLANG_VER"
+          } > /tmp/ak3/BuildInfo
+          (cd /tmp/ak3 && zip -r9 "$GITHUB_WORKSPACE/dist/$ZIP" . -x '.git/*')
+          (cd dist && sha256sum "$ZIP" > "$ZIP.sha256")
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SM8450-${{ env.DEVICE }}-KSU-SUSFS-NoMount${{ steps.tag.outputs.suffix }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Build summary
+        if: always()
+        env:
+          TAG_SUFFIX: ${{ steps.tag.outputs.suffix }}
+          SUSFS_SHA: ${{ steps.pins.outputs.susfs_sha }}
+          KSU_SHA: ${{ steps.pins.outputs.ksu_sha }}
+          NOMOUNT_SHA: ${{ steps.pins.outputs.nomount_sha }}
+        run: |
+          KERNEL_SHA=$(git rev-parse --short HEAD 2>/dev/null || echo n/a)
+          KREL=$(cat out/include/config/kernel.release 2>/dev/null || echo n/a)
+          SUSFS_VER=$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"/\1/p' /tmp/susfs4ksu/kernel_patches/include/linux/susfs.h 2>/dev/null)
+          NOMOUNT_VER=$(sed -n 's/^#define NOMOUNT_BASE_VERSION "\(.*\)"/\1/p' /tmp/nomount/kernel/src/nomount.h 2>/dev/null)
+          ZIP="SM8450-${DEVICE}-KSU-SUSFS-NoMount${TAG_SUFFIX}.zip"
+          {
+            echo "## SM8450 ($DEVICE) - KernelSU-Next + SUSFS + NoMount (floating)"
+            echo ""
+            echo "- result: **${{ job.status }}**"
+            echo "- kernel: \`$KERNEL_SHA\` (${GITHUB_REF_NAME}), release \`$KREL\`"
+            echo "- KernelSU-Next: \`${KSU_SHA:-unresolved}\` (${KSU_BRANCH})"
+            echo "- SUSFS: \`${SUSFS_SHA:-unresolved}\` ${SUSFS_VER:-unknown} (${SUSFS_BRANCH})"
+            echo "- NoMount: \`${NOMOUNT_SHA:-unresolved}\` ${NOMOUNT_VER:-unknown} (${NOMOUNT_REF})"
+            echo "- clang: ${CLANG_VER}, tag: \`${TAG_SUFFIX#-}\`"
+            echo "- artifact: \`SM8450-${DEVICE}-KSU-SUSFS-NoMount${TAG_SUFFIX}\`"
+            [ -f "dist/$ZIP.sha256" ] && echo "- sha256: \`$(cut -d' ' -f1 "dist/$ZIP.sha256")\`"
+            echo "- reproduce this build: \`susfs_commit=${SUSFS_SHA}\` \`ksu_commit=${KSU_SHA}\`"
+            echo ""
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          } >> "$GITHUB_STEP_SUMMARY"
