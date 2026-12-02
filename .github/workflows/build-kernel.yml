@@ -45,6 +45,7 @@ jobs:
       NOMOUNT_REF: master
       AK3_REPO: https://github.com/osm0sis/AnyKernel3
       AK3_BRANCH: master
+      AK3_TOOLS_BRANCH: arm64-tools
       BUILD_TAG: ${{ inputs.tag }}
       SUSFS_COMMIT: ${{ inputs.susfs_commit }}
       KSU_COMMIT: ${{ inputs.ksu_commit }}
@@ -268,6 +269,16 @@ jobs:
             git -C /tmp/ak3 checkout -q "$AK3_SHA"; }
           [ "$(git -C /tmp/ak3 rev-parse HEAD)" = "$AK3_SHA" ] || { echo "ERROR: AK3 pin mismatch" >&2; exit 1; }
           rm -rf /tmp/ak3/.git
+          # master ships 32-bit tools; ingres recovery is arm64-only
+          TOOLS_SHA="$(git ls-remote "$AK3_REPO" "refs/heads/$AK3_TOOLS_BRANCH" | awk '{print $1; exit}')"
+          [[ "$TOOLS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: cannot resolve AnyKernel3 $AK3_TOOLS_BRANCH tip" >&2; exit 1; }
+          git clone -q --depth 1 -b "$AK3_TOOLS_BRANCH" "$AK3_REPO" /tmp/ak3-tools
+          [ "$(git -C /tmp/ak3-tools rev-parse HEAD)" = "$TOOLS_SHA" ] || {
+            git -C /tmp/ak3-tools fetch -q --depth=1 origin "$TOOLS_SHA"
+            git -C /tmp/ak3-tools checkout -q "$TOOLS_SHA"; }
+          [ "$(git -C /tmp/ak3-tools rev-parse HEAD)" = "$TOOLS_SHA" ] || { echo "ERROR: AK3 tools pin mismatch" >&2; exit 1; }
+          rm -rf /tmp/ak3-tools/.git
+          cp -f /tmp/ak3-tools/* /tmp/ak3/tools/
           cp out/arch/arm64/boot/Image /tmp/ak3/Image
           test -s /tmp/ak3/Image
           sed -i \
@@ -293,7 +304,7 @@ jobs:
             echo "ksu=$(git -C KernelSU-Next rev-parse HEAD) ($KSU_BRANCH)"
             echo "susfs=$SUSFS_SHA ($SUSFS_BRANCH)"
             echo "nomount=$NOMOUNT_SHA ($NOMOUNT_REF)"
-            echo "ak3=$AK3_SHA ($AK3_BRANCH)"
+            echo "ak3=$AK3_SHA ($AK3_BRANCH) + $TOOLS_SHA ($AK3_TOOLS_BRANCH)"
             echo "tag=${TAG_SUFFIX#-}"
             echo "clang=$CLANG_VER"
           } > /tmp/ak3/BuildInfo
