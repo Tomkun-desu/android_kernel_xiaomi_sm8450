@@ -19,7 +19,7 @@ on:
         default: ""
         type: string
   push:
-    branches: [lineageOS-24-A17-LTS]
+    branches: [kingD2N-lineageOS-24-A17-LTS]
 
 permissions:
   contents: read
