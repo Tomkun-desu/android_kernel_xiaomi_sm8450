@@ -42,7 +42,7 @@ jobs:
       SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu
       SUSFS_BRANCH: gki-android12-5.10
       NOMOUNT_REPO: https://github.com/maxsteeel/nomount
-      NOMOUNT_REF: master
+      NOMOUNT_REF: dev
       AK3_REPO: https://github.com/osm0sis/AnyKernel3
       AK3_BRANCH: master
       AK3_TOOLS_BRANCH: arm64-tools
