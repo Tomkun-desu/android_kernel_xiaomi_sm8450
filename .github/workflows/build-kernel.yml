@@ -19,7 +19,7 @@ on:
         default: ""
         type: string
   push:
-    branches: [lineage-23.2]
+    branches: [ingres-centre-lineage-23.2]
 
 permissions:
   contents: read
