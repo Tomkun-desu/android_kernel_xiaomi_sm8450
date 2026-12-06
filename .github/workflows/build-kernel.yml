@@ -19,7 +19,7 @@ on:
         default: ""
         type: string
   push:
-    branches: [calcite]
+    branches: [ingres-aospa-calcite]
 
 permissions:
   contents: read
