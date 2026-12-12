@@ -162,6 +162,11 @@ jobs:
              /tmp/susfs4ksu/kernel_patches/include/linux/susfs_def.h include/linux/
           PATCH="/tmp/susfs4ksu/kernel_patches/50_add_susfs_in_${SUSFS_BRANCH}.patch"
           test -s "$PATCH"
+          # 5.10.276 LTS added a vfs_statx error guard that the upstream hook
+          # patch predates; re-anchor it so the hook lands after the guard
+          if grep -q 'goto out_path;' fs/stat.c; then
+            python3 .github/scripts/adapt_susfs_patch.py "$PATCH"
+          fi
           # context-only drift (LTS lines changing around a hook) is tolerated at -C1;
           # anything that still fails is a real conflict and stops the build
           APPLY_OPTS=""
